@@ -62,6 +62,8 @@ def main():
             print('=== RECEIVE ===')
         results = []
         buf = b''
+        prevContinueBody = None
+        continueRepeats = 0
         while True:
             defaultDelay = at.Delay.AfterInvoke if(not isObex) else 0
             time.sleep(wait if(wait) else defaultDelay)
@@ -75,14 +77,33 @@ def main():
                 print(tmp.decode('ascii', errors='backslashreplace'), end='')
 
             if(isObex): # obex command result handling
-                try:
-                    if(obex.evaluateResponse(buf, results, ser, isObex==obex.QuickSyncOperation.Upload)):
-                        return b''.join(results)
-                    else:
+                # parse individual packets out of buf using the embedded length field
+                done = False
+                while len(buf) >= 3:
+                    pktLen = struct.unpack('>H', buf[1:3])[0]
+                    if(pktLen < 3 or len(buf) < pktLen):
+                        break  # incomplete packet, wait for more bytes
+                    pkt, buf = buf[:pktLen], buf[pktLen:]
+                    # detect echo loop: device sends identical Continue bodies (no real data)
+                    if(pkt[0] & obex.Mask.NotFinal == obex.ReCode.Continue):
+                        body = b''.join(obex.parseHeaders(pkt[3:]))
+                        if(body == prevContinueBody):
+                            continueRepeats += 1
+                            if(continueRepeats >= 3):
+                                done = True
+                                break
+                        else:
+                            prevContinueBody = body
+                            continueRepeats = 1
+                    try:
+                        if(obex.evaluateResponse(pkt, results, ser, isObex==obex.QuickSyncOperation.Upload)):
+                            done = True
+                            break
+                    except obex.InvalidObexLengthException:
                         buf = b''
-                except obex.InvalidObexLengthException:
-                    # incomplete transmission, read more bytes from serial port
-                    continue
+                        break
+                if(done):
+                    return b''.join(results)
 
             else: # AT command result handling
                 try:
