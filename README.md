@@ -45,6 +45,14 @@ python3 -m QuickSync4Linux deletecontact 517
 # show files on device
 python3 -m QuickSync4Linux listfiles
 
+# recursively walk the whole Obex filesystem and print it as a tree
+python3 -m QuickSync4Linux explore
+# start the walk in a subfolder instead of the root
+python3 -m QuickSync4Linux explore --path telecom
+# connect with the standard Bluetooth FolderBrowsing UUID instead of DesSync
+# (some devices only expose the full tree this way)
+python3 -m QuickSync4Linux explore fbs
+
 # download file "/Pictures/Gigaset.jpg" from device into local file "gigaset.jpg"
 python3 -m QuickSync4Linux download "/Pictures/Gigaset.jpg" --file gigaset.jpg
 

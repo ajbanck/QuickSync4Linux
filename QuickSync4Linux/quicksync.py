@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 from pathlib import Path
+from xml.dom import minidom
 import configparser
 
 import serial
@@ -29,11 +30,12 @@ def main():
         description='Communicate with Gigaset devices',
         epilog=f'Version {__version__}, (c) Georg Sieber 2023-2024. If you like this program please consider making a donation using the sponsor button on GitHub (https://github.com/schorschii/QuickSync4Linux) to support the development. It depends on users like you if this software gets further updates.'
     )
-    parser.add_argument('action', help='one of: info, obexinfo, dial, getcontacts, createcontact, editcontact, deletecontact, listfiles, upload, download, delete')
-    parser.add_argument('options', nargs='?', help='e.g. a phone number for the "dial" action, a luid for contact operations or a file name on device for file actions')
+    parser.add_argument('action', help='one of: info, obexinfo, dial, getcontacts, createcontact, editcontact, deletecontact, listfiles, explore, upload, download, delete')
+    parser.add_argument('options', nargs='?', help='e.g. a phone number for the "dial" action, a luid for contact operations, a file name on device for file actions, or "fbs" for the "explore" action to connect with the FolderBrowsing UUID instead of DesSync')
     parser.add_argument('-d', '--device', default=config.get('device', '/dev/ttyACM0'), help='serial port device')
     parser.add_argument('-b', '--baud', default=config.get('baud', 9600))
     parser.add_argument('-f', '--file', default='-', help='file to read from or write into, stdout/stdin default')
+    parser.add_argument('-p', '--path', default='', help='subfolder to start the "explore" action in (e.g. "telecom"); the tree is walked from there instead of the Obex root')
     parser.add_argument('-v', '--verbose', action='count', default=0, help='print complete AT/Obex serial communication')
     args = parser.parse_args()
 
@@ -350,6 +352,91 @@ def main():
                     file['user-perm'],
                     str(round(int(file['size'])/1024, 1)) + ' KiB'
                 )
+
+        time.sleep(at.Delay.ObexBoundary)
+        sendAndReadResponse(at.formatCommand(at.Command.ExitObex), wait=at.Delay.ObexBoundary)
+        time.sleep(at.Delay.AfterExitObex)
+        sendAndReadResponse(at.formatCommand(at.Command.Reset), wait=at.Delay.AfterExitObex)
+
+
+    elif(args.action == 'explore'):
+        # Unlike "listfiles" (which only inspects the known media folders), this
+        # recursively walks the complete Obex filesystem and prints it as a tree.
+        # Some devices expose the full tree only through the standard Bluetooth
+        # FolderBrowsing service instead of the Gigaset DesSync one, so allow
+        # selecting it with the "fbs" option.
+        useFolderBrowsing = (args.options == 'fbs')
+        serviceUuid = obex.ServiceUuid.FolderBrowsing if(useFolderBrowsing) else obex.ServiceUuid.DesSync
+        print('Connecting with', 'FolderBrowsing' if(useFolderBrowsing) else 'DesSync', 'UUID')
+
+        sendAndReadResponse(at.formatCommand(at.Command.EnterObex), wait=at.Delay.AfterEnterObex)
+        sendAndReadResponse(
+            obex.compileConnect(obex.compileMessage(obex.Header.Target, serviceUuid)),
+            isObex=True
+        )
+
+        def setPath(flags, name=None):
+            payload = struct.pack('B', flags) + struct.pack('B', obex.SetPathFlags.Constants)
+            if(name is not None):
+                payload += obex.compileNameHeader(name)
+            sendAndReadResponse(obex.compileMessage(obex.OpCode.SetPath, payload), isObex=True)
+
+        # reset to the Obex root (empty name = root per the Obex spec)
+        setPath(0, '')
+
+        # optionally descend into the requested start folder before walking
+        startPath = ''
+        for segment in args.path.split('/'):
+            if(not segment): continue
+            setPath(obex.SetPathFlags.DontCreate, segment)
+            startPath += '/' + segment
+            print('Navigated into', startPath)
+
+        def walk(path):
+            try:
+                listing = sendAndReadResponse(
+                    obex.compileMessage(
+                        obex.OpCode.Get+obex.Mask.Final,
+                        obex.compileMessage(obex.Header.Type, obex.ObjectMimeType.FolderListing)
+                    ),
+                    isObex=True
+                )
+            except obex.ObexException as e:
+                # a folder we cannot read should not abort the whole walk
+                print((path or '/')+':', e)
+                return
+
+            if(not listing):
+                print((path or '/')+':', '(empty)')
+                return
+
+            document = minidom.parseString(listing.decode('utf8')).documentElement
+
+            for file in document.getElementsByTagName('file'):
+                print('{}/{}  [{} bytes, {}]'.format(
+                    path,
+                    file.getAttribute('name'),
+                    file.getAttribute('size') or '?',
+                    file.getAttribute('user-perm') or '?'
+                ))
+
+            for folder in document.getElementsByTagName('folder'):
+                name = folder.getAttribute('name')
+                subPath = path + '/' + name
+                try:
+                    setPath(obex.SetPathFlags.DontCreate, name)
+                except obex.ObexException as e:
+                    print(subPath+'/:', e)
+                    continue
+                print(subPath + '/')
+                try:
+                    walk(subPath)
+                finally:
+                    # back out one level again (equivalent to "cd ..") so that
+                    # sibling folders are resolved relative to the parent
+                    setPath(obex.SetPathFlags.LayerUp)
+
+        walk(startPath)
 
         time.sleep(at.Delay.ObexBoundary)
         sendAndReadResponse(at.formatCommand(at.Command.ExitObex), wait=at.Delay.ObexBoundary)
